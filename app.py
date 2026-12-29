@@ -540,6 +540,11 @@ IMPACT = {
     "السمعة في قوائم الحظر":
         "لو العنوان ظهر في قائمة حظر، إيميلات الموقع بتترفض عند كتير من المستقبِلين، والوصول لبعض "
         "الخدمات بيتقيّد. التكلفة: عملاء مش بيوصلهم الرد، ونماذج التسجيل بتفشل من غير سبب واضح.",
+    "تسريبات معروفة للنطاق":
+        "لما نطاقك يظهر في تسريب معروف، اللي بيتكشف غالبًا بيانات حسابات مستخدمينك: إيميلات وكلمات سر "
+        "(مشفّرة أو لا)، وأحيانًا أسماء وأرقام. اللي بيحصل بعدها: تجربة نفس كلمات السر على مواقع تانية، "
+        "ورسائل تصيّد مقنعة لأن اللي بيسأل عارف إن الشخص ده عميل عندك. التكلفة الحقيقية مش عندك انت — "
+        "عند المستخدمين اللي وثقوا فيك.",
 }
 
 
@@ -1040,6 +1045,178 @@ def check_reputation(ips, deadline):
 
 
 # --------------------------------------------------------------------------
+# تسريبات معروفة (Have I Been Pwned)
+#   * قائمة التسريبات العامة (breaches) مجانية من غير مفتاح، فبنفحص بيها
+#     النطاق نفسه: هل النطاق ده ظهر في تسريب معروف؟
+#   * فحص إيميل بعينه محتاج مفتاح HIBP API (مدفوع). من غير مفتاح بنقول كده
+#     صراحةً في كارت واضح — مش بنخترع نتيجة ولا بنلمّح إننا فحصنا.
+# --------------------------------------------------------------------------
+HIBP_BREACHES_URL = "https://haveibeenpwned.com/api/v3/breaches"
+HIBP_ACCOUNT_URL = "https://haveibeenpwned.com/api/v3/breachedaccount/%s"
+HIBP_TIMEOUT = 8.0
+HIBP_CACHE_TTL = 6 * 3600
+HIBP_UA = "SecureAuditPro/2.0 (defensive breach lookup)"
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}$")
+BREACH_NAME = "تسريبات معروفة للنطاق"
+
+_hibp_cache = {"at": 0.0, "data": None}
+_hibp_lock = threading.Lock()
+
+
+def _hibp_get(url, api_key=None):
+    headers = {"User-Agent": HIBP_UA, "Accept": "application/json"}
+    if api_key:
+        headers["hibp-api-key"] = api_key
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=HIBP_TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def hibp_all_breaches():
+    """كل التسريبات المسجّلة — مجاني من غير مفتاح، ومخزّن 6 ساعات في الذاكرة."""
+    with _hibp_lock:
+        cached = _hibp_cache["data"]
+        fresh = (time.time() - _hibp_cache["at"]) < HIBP_CACHE_TTL
+    if cached and fresh:
+        return cached
+    try:
+        data = _hibp_get(HIBP_BREACHES_URL)
+    except Exception:
+        raise ScanError("مقدرناش نوصل لقائمة التسريبات (Have I Been Pwned) دلوقتي، فمفيش نتيجة بنخترعها.")
+    if not isinstance(data, list):
+        raise ScanError("رد قائمة التسريبات مش بالشكل المتوقع، فمفيش نتيجة بنخترعها.")
+    with _hibp_lock:
+        _hibp_cache["data"] = data
+        _hibp_cache["at"] = time.time()
+    return data
+
+
+def _apex(host):
+    h = (host or "").lower().strip(".")
+    if h.startswith("www."):
+        h = h[4:]
+    return h
+
+
+def _breach_facts(b):
+    bits = []
+    if b.get("BreachDate"):
+        bits.append("تاريخ التسريب: %s" % b["BreachDate"])
+    if b.get("PwnCount"):
+        try:
+            bits.append("حسابات متأثرة: %s" % format(int(b["PwnCount"]), ","))
+        except (TypeError, ValueError):
+            pass
+    classes = b.get("DataClasses") or []
+    if classes:
+        bits.append("أنواع البيانات: %s" % "، ".join(classes[:8]))
+    return " | ".join(bits) or None
+
+
+def check_breach_domain(host):
+    """فحص مجاني: هل نطاق الموقع ظاهر في أي تسريب معروف في HIBP؟"""
+    apex = _apex(host)
+    if not apex:
+        return [_item(BREACH_NAME, "warn", "مقدرناش نحدد نطاق الموقع من الرابط، فمفيش فحص تسريبات.", None, None)]
+    try:
+        all_breaches = hibp_all_breaches()
+    except ScanError as exc:
+        return [_item(BREACH_NAME, "warn", str(exc), None, None)]
+    matches = []
+    for b in all_breaches:
+        dom = (b.get("Domain") or "").lower().strip(".")
+        if dom and (apex == dom or apex.endswith("." + dom)):
+            matches.append(b)
+    if not matches:
+        return [_item(BREACH_NAME, "pass",
+                      "النطاق مش موجود في أي تسريب من %d تسريب مسجّل في Have I Been Pwned. "
+                      "ده مش ضمان إن مفيش تسريب حصل ومحدش عرفه، بس مفيش تسريب معروف مرتبط بالنطاق ده."
+                      % len(all_breaches), None, None)]
+    matches.sort(key=lambda b: (b.get("BreachDate") or ""), reverse=True)
+    names = "، ".join("«%s» (%s)" % (b.get("Title") or b.get("Name") or "؟", b.get("BreachDate") or "؟")
+                      for b in matches[:5])
+    more = "" if len(matches) <= 5 else " وغيرها %d" % (len(matches) - 5)
+    value = " | ".join(v for v in [_breach_facts(b) for b in matches[:3]] if v) or None
+    return [_item(BREACH_NAME, "fail",
+                  "النطاق ظهر في %s: %s%s." % (
+                      _ar_count(len(matches), "تسريب واحد", "تسريبين", "تسريبات", "تسريب"), names, more),
+                  value,
+                  "غيّر كلمات السر المرتبطة بالنطاق، فعّل التحقق بخطوتين، وبلّغ المستخدمين لو بياناتهم اتكشفت.")]
+
+
+def _clean_domain_input(raw):
+    h = (raw or "").strip().lower()
+    if "://" in h:
+        h = urlsplit(h).hostname or ""
+    else:
+        h = h.split("/")[0].split("?")[0]
+    h = h.split(":")[0].strip(".")
+    if not h or "." not in h or " " in h or len(h) > 253:
+        raise ScanError("ده مش نطاق صالح. اكتب زي example.com")
+    return h
+
+
+def breach_domain_report(raw):
+    apex = _clean_domain_input(raw)
+    items = check_breach_domain(apex)
+    status = items[0]["status"]
+    if status == "fail":
+        verdict = "النطاق ده ظاهر في تسريبات معروفة."
+    elif status == "pass":
+        verdict = "النطاق مش ظاهر في أي تسريب معروف."
+    else:
+        verdict = "مقدرناش نتحقق من قائمة التسريبات دلوقتي."
+    return items, verdict
+
+
+def breach_email_report(addr):
+    addr = (addr or "").strip()
+    if not EMAIL_RE.match(addr):
+        raise ScanError("ده مش إيميل صالح.")
+    key = (os.environ.get("HIBP_API_KEY") or "").strip()
+    if not key:
+        return ([_item("فحص الإيميل: محتاج مفتاح API", "warn",
+                       "فحص إيميل بعينه في Have I Been Pwned محتاج مفتاح HIBP API مدفوع. "
+                       "من غير مفتاح الأداة مش بتعمل الفحص ومش بتدّعي إنها عملته. "
+                       "اللي الكارت ده بيمثله: طلب واحد للـAPI بيرجّع كل التسريبات اللي الإيميل ده ظهر فيها، "
+                       "بتاريخ كل تسريب وأنواع البيانات المكشوفة. "
+                       "ولو عايز تفحص دلوقتي مجانًا، اعملها يدويًا على haveibeenpwned.com — نفس المصدر ونفس النتيجة.",
+                       None,
+                       "HIBP_API_KEY=<المفتاح>   # في متغيرات بيئة السيرفر على Render")],
+                "مفيش فحص إيميل من غير مفتاح HIBP API — الكارت تحت بيقول بالظبط إيه اللي كان هيتعمل.")
+    try:
+        data = _hibp_get(HIBP_ACCOUNT_URL % quote(addr, safe=""), api_key=key)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return ([_item("تسريبات الإيميل", "pass", "الإيميل مش موجود في أي تسريب معروف في HIBP.", None, None)],
+                    "الإيميل مش ظاهر في أي تسريب معروف.")
+        if exc.code == 401:
+            return ([_item("تسريبات الإيميل", "warn", "مفتاح HIBP API مرفوض (401). اتأكد إنه صح ومفعّل.", None, None)],
+                    "المفتاح مرفوض.")
+        if exc.code == 429:
+            return ([_item("تسريبات الإيميل", "warn", "حد الطلبات على HIBP خلص دلوقتي (429). جرّب بعد شوية.", None, None)],
+                    "الخدمة رفضت الطلب مؤقتًا.")
+        return ([_item("تسريبات الإيميل", "warn", "الخدمة رجّعت خطأ (%d)، فمفيش نتيجة بنخترعها." % exc.code, None, None)],
+                "حصل خطأ من الخدمة.")
+    except Exception:
+        return ([_item("تسريبات الإيميل", "warn", "مقدرناش نوصل لـHave I Been Pwned دلوقتي، فمفيش نتيجة بنخترعها.", None, None)],
+                "مقدرناش نتحقق دلوقتي.")
+    if not isinstance(data, list) or not data:
+        return ([_item("تسريبات الإيميل", "pass", "الإيميل مش موجود في أي تسريب معروف في HIBP.", None, None)],
+                "الإيميل مش ظاهر في أي تسريب معروف.")
+    data.sort(key=lambda b: (b.get("BreachDate") or ""), reverse=True)
+    items = []
+    for b in data[:10]:
+        items.append(_item("تسريب: %s" % (b.get("Title") or "؟"), "fail",
+                           "الإيميل ظهر في تسريب «%s» بتاريخ %s. البيانات المكشوفة: %s." % (
+                               b.get("Title") or "؟", b.get("BreachDate") or "غير معلن",
+                               "، ".join((b.get("DataClasses") or [])[:6]) or "غير محددة"),
+                           _breach_facts(b),
+                           "غيّر كلمة السر بتاعة الإيميل ده على الموقع ده فورًا، وفعّل التحقق بخطوتين."))
+    return items, "الإيميل ظاهر في %s." % _ar_count(len(data), "تسريب واحد", "تسريبين", "تسريبات", "تسريب")
+
+
+# --------------------------------------------------------------------------
 # فحوصات إضافية: طرق HTTP، محتوى مختلط، robots.txt، تخزين مؤقت
 # --------------------------------------------------------------------------
 RISKY_METHODS = ("PUT", "DELETE", "PATCH", "TRACE", "CONNECT")
@@ -1405,6 +1582,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </a>
   <nav class="topnav">
     <a class="navlink" href="/">فحص جديد</a>
+    <a class="navlink" href="/breach">فحص التسريبات</a>
   </nav>
 </header>
 
@@ -1551,7 +1729,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </ol>
   {% endfor %}
 
-  <h2 class="section-title"><span class="section-num">10</span> كود الموقع</h2>
+  <h2 class="section-title"><span class="section-num">11</span> كود الموقع</h2>
   {% if results.source %}
   <section class="card reveal" style="--d:0ms">
     <div class="tag-row">
@@ -1570,7 +1748,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <section class="card reveal"><p class="muted">{{ results.source_error }}</p></section>
   {% endif %}
 
-  <h2 class="section-title"><span class="section-num">11</span> وسائل التواصل</h2>
+  <h2 class="section-title"><span class="section-num">12</span> وسائل التواصل</h2>
   {% if results.contacts and results.contacts.total %}
   <section class="card reveal" style="--d:0ms">
     {% if results.contacts.emails %}
@@ -1666,6 +1844,129 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </body>
 </html>
 """
+
+HTML_BREACH = r"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>فحص التسريبات — SecureAudit Pro</title>
+<link rel="stylesheet" href="/ui.css">
+</head>
+<body class="is-home">
+
+<header class="topbar">
+  <a class="brand" href="/">
+    <span class="mark">{{ mark_svg|safe }}</span>
+    <span class="brand-text">
+      <strong>SecureAudit<span class="brand-accent">Pro</span></strong>
+      <small>by Abdelrahman Mohammed</small>
+    </span>
+  </a>
+  <nav class="topnav">
+    <a class="navlink" href="/">فحص جديد</a>
+    <a class="navlink" href="/breach">فحص التسريبات</a>
+  </nav>
+</header>
+
+<main class="page">
+{% if results %}
+  <section class="report-head">
+    <p class="eyebrow">تقرير فحص التسريبات</p>
+    <h1 class="report-title">نتيجة فحص <span class="mono">{{ results.q }}</span></h1>
+    <p class="lede">{{ results.verdict }}</p>
+  </section>
+
+  <ol class="findings">
+    {% for item in results['items'] %}
+    <li class="finding {{ item.status }}">
+      <span class="finding-num mono">{{ '%02d'|format(loop.index) }}</span>
+      <div class="finding-body">
+        <div class="finding-top">
+          <h3 class="mono">{{ item.name }}</h3>
+          <span class="chip {{ item.status }}">{{ item.label }}</span>
+        </div>
+        <p class="finding-text">{{ item.message }}</p>
+        {% if item.value %}<code class="value mono">{{ item.value }}</code>{% endif %}
+        {% if item.status != 'pass' and item.fix %}<pre class="fix mono">{{ item.fix }}</pre>{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+
+  <p class="footnote">المصدر: قائمة التسريبات العامة في Have I Been Pwned. الفحص قراءة بس — مفيش أي بيانات بتتبعت لأي موقع تاني.</p>
+  <p class="note"><a href="/breach">افحص إيميل أو نطاق تاني</a></p>
+{% else %}
+  <section class="hero">
+    <p class="eyebrow">تسريبات معروفة · Have I Been Pwned</p>
+    <h1 class="hero-title">افحص إيميل أو نطاق<br><span class="hero-underline">في التسريبات المعروفة</span></h1>
+    <p class="lede">النطاق بيتفحص من قائمة التسريبات المجانية في Have I Been Pwned. فحص إيميل بعينه محتاج مفتاح HIBP API، ولو المفتاح مش متظبط الأداة بتقولك كده صراحةً بدل ما تدّعي إنها فحصت.</p>
+
+    {% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+
+    <form class="scan-card card" method="POST" action="/breach">
+      <label class="field">
+        <span class="field-label">إيميل أو نطاق</span>
+        <input type="text" name="q" value="{{ q }}" placeholder="you@example.com أو example.com"
+               autocomplete="off" spellcheck="false" required>
+      </label>
+      <button class="btn primary" type="submit">افحص</button>
+    </form>
+
+    <div class="disclaimer">
+      <strong>إيه اللي بيتفحص بالظبط:</strong> النطاق = مقارنة مع قائمة التسريبات المسجّلة (مجاني).
+      الإيميل = استعلام مباشر عن الإيميل ده، ومحتاج مفتاح HIBP API مدفوع. مفيش تخمين ومفيش نتيجة متصنّعة.
+    </div>
+  </section>
+{% endif %}
+</main>
+
+<footer class="site-foot">
+  <div class="foot-brand">
+    <span class="mark small">{{ mark_svg|safe }}</span>
+    <span>SecureAudit Pro</span>
+  </div>
+  <p class="foot-owner">صُنع وطُوّر بواسطة <strong>Abdelrahman Mohammed</strong></p>
+  <p class="foot-meta">أداة دفاعية مفتوحة الكود · {{ year }} · بتشتغل على Flask ومحصّنة ضد SSRF</p>
+</footer>
+</body>
+</html>
+"""
+
+
+def _render_breach(**kwargs):
+    ctx = {
+        "q": "",
+        "error": None,
+        "results": None,
+        "mark_svg": MARK_SVG,
+        "year": datetime.now().year,
+    }
+    ctx.update(kwargs)
+    return render_template_string(HTML_BREACH, **ctx)
+
+
+@app.route("/breach", methods=["GET", "POST"])
+def breach():
+    q = (request.form.get("q") or "").strip()
+    if request.method != "POST" or not q:
+        return _render_breach(q=q)
+    if not _rate_ok(_client_key()):
+        return _render_breach(q=q, error="عدد الفحوصات كبير من نفس الجهاز. جرّب بعد شوية.")
+    try:
+        if "@" in q:
+            items, verdict = breach_email_report(q)
+        else:
+            items, verdict = breach_domain_report(q)
+    except ScanError as exc:
+        return _render_breach(q=q, error=str(exc))
+    except Exception:
+        return _render_breach(q=q, error="حصل خطأ غير متوقع في الفحص. جرّب تاني.")
+    for item in items:
+        item["label"] = STATUS_LABELS.get(item["status"], "ناقص")
+    return _render_breach(q=q, results={"q": q, "items": items, "verdict": verdict})
+
 
 UI_CSS = """/* SecureAudit Pro — design system
    palette: warm paper + ink + vermilion accent + deep green brand
@@ -2260,6 +2561,7 @@ def scan():
         except ScanError:
             rep_ips = []
         rep_items = check_reputation(rep_ips, deadline)
+        breach_items = check_breach_domain(results_host(fetched["final_url"]))
         method_items = check_methods(fetched["final_url"], deadline)
         mixed_items = check_mixed_content(source["text"] if source else "", fetched["final_url"])
         robots_items = check_robots(fetched["final_url"], deadline)
@@ -2270,7 +2572,7 @@ def scan():
 
         # ترقيم كل النتائج بالترتيب اللي بتظهر بيه في الصفحة
         numbered = (headers + [ssl_result, redirect_check] + dns_items + cookie_items
-                    + path_items + tech_items + rep_items + extra2_items)
+                    + path_items + tech_items + rep_items + extra2_items + breach_items)
         for item in numbered:
             specific = IMPACT.get(item.get("name") or "") if item.get("status") != "pass" else None
             item["impact"] = specific or _impact_default(item)
@@ -2284,6 +2586,7 @@ def scan():
             {"num": "07", "title": "تقنيات الموقع", "items": tech_items},
             {"num": "08", "title": "السمعة", "items": rep_items},
             {"num": "09", "title": "فحوصات إضافية", "items": extra2_items},
+            {"num": "10", "title": "تسريبات معروفة", "items": breach_items},
         ]
 
         all_checks = numbered
